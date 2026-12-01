@@ -22,6 +22,7 @@ import { Container, SelectList, Text } from "@earendil-works/pi-tui";
 
 interface VllmConfig {
   endpoint: string;
+  ports?: (number | string)[];
   defaults: {
     supportsDeveloperRole: boolean;
     supportsReasoningEffort: boolean;
@@ -53,8 +54,11 @@ interface VllmConfig {
 // Default Configuration
 // =============================================================================
 
+const DEFAULT_PORTS = [11434, 11435, 11436, 11437, 11438, 11439];
+
 const DEFAULT_CONFIG: VllmConfig = {
   endpoint: "http://localhost:11434/v1",
+  ports: [...DEFAULT_PORTS],
   defaults: {
     supportsDeveloperRole: false,
     supportsReasoningEffort: false,
@@ -139,6 +143,25 @@ export function endpointForPort(portOrEndpoint: string | number, baseEndpoint = 
   return p;
 }
 
+export function resolveEndpoints(config: Pick<VllmConfig, "endpoint" | "ports">): string[] {
+  const entries = config.ports ?? DEFAULT_PORTS;
+  const out: string[] = [];
+  for (const entry of entries) {
+    const m = typeof entry === "string" ? entry.trim().match(/^(\d+)-(\d+)$/) : null;
+    if (m) {
+      const start = Number(m[1]);
+      const end = Number(m[2]);
+      if (end >= start && end - start <= 100) {
+        for (let p = start; p <= end; p++) out.push(endpointForPort(p, config.endpoint));
+        continue;
+      }
+    }
+    out.push(endpointForPort(entry, config.endpoint));
+  }
+  const deduped = [...new Set(out)];
+  return deduped.length > 0 ? deduped : [config.endpoint];
+}
+
 export function parseTokenCount(s: string): number {
   const m = s.trim().match(/^(\d+(?:\.\d+)?)([km])?$/i);
   if (!m) return NaN;
@@ -215,6 +238,7 @@ interface ServedModel {
   max_model_len?: number;
   context_window?: number;
   max_tokens?: number;
+  endpoint?: string;
 }
 
 // The reasoning_effort enum lives in the request schema and is validated before
@@ -328,9 +352,33 @@ async function discoverModels(endpoint: string): Promise<ServedModel[]> {
   // each model has max_model_len from vLLM API
   return (data.data || data.models || []).map((m: any) => ({
     ...m,
+    endpoint,
     context_window: m.max_model_len,
     max_tokens: 16384,
   }));
+}
+
+// Scan all configured endpoints in parallel, preserving configured port order.
+export async function discoverAllModels(endpoints: string[]): Promise<ServedModel[]> {
+  const results = await Promise.allSettled(endpoints.map((ep) => discoverModels(ep)));
+  const all: ServedModel[] = [];
+  for (const r of results) {
+    if (r.status === "fulfilled") all.push(...r.value);
+  }
+  return all;
+}
+
+// First-port-wins deduplication by model id.
+export function firstMatchById(served: ServedModel[]): ServedModel[] {
+  const seen = new Set<string>();
+  const out: ServedModel[] = [];
+  for (const m of served) {
+    if (!seen.has(m.id)) {
+      seen.add(m.id);
+      out.push(m);
+    }
+  }
+  return out;
 }
 
 // =============================================================================
@@ -370,23 +418,39 @@ function toModelObj(
 //
 // Pass served=[] only when the server is unreachable: then we fall back to the
 // saved set so pi can still bind a restored vllm-local model on resume.
+function portLabel(endpoint?: string): string {
+  if (!endpoint) return "";
+  try {
+    const u = new URL(endpoint);
+    return u.port || (u.protocol === "https:" ? "443" : "80");
+  } catch {
+    return endpoint;
+  }
+}
+
 export function buildModelRegistry(
   config: VllmConfig,
   served: ServedModel[],
-  servedLevels?: string[] | null,
-  perModelLevels?: { [id: string]: string[] | null }
+  servedLevels?: string[] | { [endpoint: string]: string[] | null } | null,
+  perModelLevels?: { [key: string]: string[] | null }
 ): ProviderModelConfig[] {
-  const ids = served.length > 0 ? served.map((m) => m.id) : Object.keys(config.models);
+  const deduped = firstMatchById(served);
+  const ids = deduped.length > 0 ? deduped.map((m) => m.id) : Object.keys(config.models);
   return [...new Set(ids)].map((id) => {
-    const maxModelLen = served.find((m) => m.id === id)?.max_model_len;
+    const match = deduped.find((m) => m.id === id);
+    const ep = match?.endpoint ?? config.endpoint;
+    const maxModelLen = match?.max_model_len;
     const cfg = { ...getOrDefaultModelConfig(id, maxModelLen), ...config.models[id] };
     // Explicit thinkingLevelMap wins, then levels stored on the model config, then
     // an in-memory probe, then the schema universe.
-    const levels = cfg.thinkingLevels ?? perModelLevels?.[id] ?? servedLevels;
+    const epSchemaLevels = Array.isArray(servedLevels) || servedLevels === null
+      ? servedLevels
+      : servedLevels?.[ep];
+    const levels = cfg.thinkingLevels ?? perModelLevels?.[`${ep}|${id}`] ?? perModelLevels?.[id] ?? epSchemaLevels;
     if (cfg.reasoning && !cfg.thinkingLevelMap && levels?.length) {
       cfg.thinkingLevelMap = thinkingLevelMapFrom(levels);
     }
-    return toModelObj(id, cfg, config.endpoint);
+    return toModelObj(id, cfg, ep);
   });
 }
 
@@ -410,25 +474,46 @@ export function distinctServedModels(served: ServedModel[]): ServedModel[] {
 // Extension
 // =============================================================================
 
+// Probe once per distinct endpoint + root (aliases share one chat template)
+// and fan the result out keyed by `${endpoint}|${id}`.
+async function probeAllEndpoints(
+  config: VllmConfig,
+  served: ServedModel[],
+  force = false
+): Promise<{ schemaByEp: { [ep: string]: string[] | null }; perModelLevels: { [key: string]: string[] | null } }> {
+  const endpoints = [...new Set(served.map((m) => m.endpoint ?? config.endpoint))];
+  const schemaEntries = await Promise.all(
+    endpoints.map(async (ep) => [ep, await probeReasoningLevels(ep)] as const)
+  );
+  const schemaByEp = Object.fromEntries(schemaEntries);
+  const perModelLevels: { [key: string]: string[] | null } = {};
+  await Promise.all(endpoints.map(async (ep) => {
+    const epModels = served.filter(
+      (m) => (m.endpoint ?? config.endpoint) === ep &&
+        !config.models[m.id]?.thinkingLevels &&
+        !config.models[m.id]?.thinkingLevelMap
+    );
+    if (epModels.length === 0) return;
+    const levels = await probeServedLevels(ep, epModels, schemaByEp[ep] ?? DEFAULT_REASONING_LEVELS, force);
+    for (const [id, val] of Object.entries(levels)) {
+      perModelLevels[`${ep}|${id}`] = val;
+    }
+  }));
+  return { schemaByEp, perModelLevels };
+}
+
 export default async function (pi: ExtensionAPI) {
   // Register saved + served models at startup so pi can resolve the persisted
   // model choice (pi.setModel also records defaultModel; unregistered provider
   // was why boot/resume fell back to the next provider).
   const bootConfig = loadConfig();
-  const [served, schemaLevels] = await Promise.all([
-    discoverModels(bootConfig.endpoint).catch(() => [] as ServedModel[]), // down: still register saved models so resume binds
-    probeReasoningLevels(bootConfig.endpoint),
-  ]);
-  // Models with levels stored on their config skip probing; the rest are probed
-  // in memory only (nothing is persisted until you reload in /vllm).
-  const unknown = served.filter((m) => !bootConfig.models[m.id]?.thinkingLevels && !bootConfig.models[m.id]?.thinkingLevelMap);
-  const perModelLevels = unknown.length > 0
-    ? await probeServedLevels(bootConfig.endpoint, unknown, schemaLevels ?? DEFAULT_REASONING_LEVELS)
-    : {};
-  const bootModels = buildModelRegistry(bootConfig, served, schemaLevels, perModelLevels);
+  const bootEndpoints = resolveEndpoints(bootConfig);
+  const served = await discoverAllModels(bootEndpoints);
+  const { schemaByEp, perModelLevels } = await probeAllEndpoints(bootConfig, served);
+  const bootModels = buildModelRegistry(bootConfig, served, schemaByEp, perModelLevels);
   if (bootModels.length > 0) {
     pi.registerProvider("vllm-local", {
-      baseUrl: bootConfig.endpoint,
+      baseUrl: bootModels[0].baseUrl ?? bootConfig.endpoint,
       apiKey: "local-model",
       api: "openai-completions",
       models: bootModels,
@@ -444,7 +529,7 @@ export default async function (pi: ExtensionAPI) {
     if (served.some((m) => m.id === staleId)) return; // model still served, nothing to do
     const distinct = distinctServedModels(served);
     const target = distinct.length === 1
-      ? buildModelRegistry(bootConfig, served, schemaLevels, perModelLevels).find((m) => m.id === distinct[0].id)
+      ? buildModelRegistry(bootConfig, served, schemaByEp, perModelLevels).find((m) => m.id === distinct[0].id)
       : undefined;
     if (target) {
       await pi.setModel(target);
@@ -463,6 +548,7 @@ export default async function (pi: ExtensionAPI) {
     if (!modelId) return;
 
     const config = loadConfig();
+    const activeEndpoint = (ctx.model as any)?.baseUrl || config.endpoint;
 
     // Never ship a reasoning_effort a gate rejects: vLLM validates the schema
     // before model lookup and the chat template after it, so either can 400. Use
@@ -470,7 +556,7 @@ export default async function (pi: ExtensionAPI) {
     // with null still goes out as itself), falling back to the schema enum.
     const payload = event.payload as any;
     if (typeof payload.reasoning_effort === "string" &&
-        shouldDropEffort(payload.reasoning_effort, (ctx.model as any)?.thinkingLevelMap, levelCache.get(config.endpoint))) {
+        shouldDropEffort(payload.reasoning_effort, (ctx.model as any)?.thinkingLevelMap, levelCache.get(activeEndpoint))) {
       delete payload.reasoning_effort;
     }
 
@@ -504,59 +590,60 @@ export default async function (pi: ExtensionAPI) {
         return;
       }
 
-      // Load config to get endpoint, override with port arg if provided
+      // Load config: explicit arg scans just that port/URL; otherwise scan configured ports
       const config = loadConfig();
-      let endpoint = args?.trim() ? endpointForPort(args.trim(), config.endpoint) : config.endpoint;
+      const explicitArg = args?.trim();
+      const scanEndpoints = explicitArg
+        ? [endpointForPort(explicitArg, config.endpoint)]
+        : resolveEndpoints(config);
 
-      // Discover models from local vLLM API
-      let availableModels: ServedModel[] = [];
+      // Discover models across configured endpoints in parallel
+      let availableModels: ServedModel[] = await discoverAllModels(scanEndpoints);
 
-      try {
-        availableModels = await discoverModels(endpoint);
-      } catch (error) {
-        // If not explicitly passed as arg, prompt user for an alternate port/endpoint
-        if (!args?.trim()) {
+      if (availableModels.length === 0) {
+        if (!explicitArg) {
           const customPort = await ctx.ui.input(
-            `No server detected at ${endpoint}. Enter local port or URL:`,
+            `No server detected on ${scanEndpoints.map(portLabel).join(", ")}. Enter local port or URL:`,
             "11434"
           );
           if (customPort?.trim()) {
-            endpoint = endpointForPort(customPort.trim(), config.endpoint);
+            const customEp = endpointForPort(customPort.trim(), config.endpoint);
             try {
-              availableModels = await discoverModels(endpoint);
+              availableModels = await discoverModels(customEp);
             } catch (retryErr) {
-              ctx.ui.notify(`Failed to discover vLLM models at ${endpoint}: ${retryErr instanceof Error ? retryErr.message : String(retryErr)}`, "error");
+              ctx.ui.notify(`Failed to discover vLLM models at ${customEp}: ${retryErr instanceof Error ? retryErr.message : String(retryErr)}`, "error");
               return;
             }
           } else {
             return;
           }
         } else {
-          ctx.ui.notify(`Failed to discover vLLM models at ${endpoint}: ${error instanceof Error ? error.message : String(error)}`, "error");
+          ctx.ui.notify(`No models found on vLLM server at ${scanEndpoints[0]}`, "warning");
           return;
         }
       }
 
       if (availableModels.length === 0) {
-        ctx.ui.notify(`No models found on vLLM server at ${endpoint}`, "warning");
+        ctx.ui.notify("No models found on vLLM servers", "warning");
         return;
       }
 
-      const schemaLevels = await probeReasoningLevels(endpoint);
-      const levelCandidates = schemaLevels ?? DEFAULT_REASONING_LEVELS;
-      // Probe only models with no stored levels; in memory, not persisted.
-      const unknown = availableModels.filter((m) => !config.models[m.id]?.thinkingLevels && !config.models[m.id]?.thinkingLevelMap);
-      const perModelLevels: { [id: string]: string[] | null } = unknown.length > 0
-        ? await probeServedLevels(endpoint, unknown, levelCandidates)
-        : {};
+      const { schemaByEp, perModelLevels } = await probeAllEndpoints(config, availableModels);
+      const multipleServers = new Set(availableModels.map((m) => m.endpoint)).size > 1;
 
-      // Show model selection menu
-      const selectedModelId = await ctx.ui.custom((tui, theme, _kb, done) => {
-        const items = availableModels.map((m) => ({
-          value: m.id,
-          label: m.name ?? m.id,
-          description: `Ctx: ${m.context_window ?? "?"}, Max: ${m.max_tokens ?? "?"}`,
-        }));
+      // Show model selection menu; encode endpoint + id in value so user can pick
+      // a specific port when multiple servers serve the same model id.
+      const selected = await ctx.ui.custom<{ modelId: string; endpoint: string } | undefined>((tui, theme, _kb, done) => {
+        const items = availableModels.map((m) => {
+          const ep = m.endpoint ?? config.endpoint;
+          const port = portLabel(ep);
+          const prefix = multipleServers && port ? `:${port} ` : "";
+          return {
+            value: `${ep}|${m.id}`,
+            label: `${prefix}${m.name ?? m.id}`,
+            description: `Ctx: ${m.context_window ?? "?"}, Max: ${m.max_tokens ?? "?"}`,
+          };
+        });
 
         const selectList = new SelectList(
           items,
@@ -570,15 +657,12 @@ export default async function (pi: ExtensionAPI) {
           }
         );
 
-        let selectedId = items[0]?.value;
         selectList.onSelect = (item) => {
-          done({ selectedModelId: item.value });
+          const sep = item.value.indexOf("|");
+          done({ endpoint: item.value.slice(0, sep), modelId: item.value.slice(sep + 1) });
         };
         selectList.onCancel = () => {
           done(undefined);
-        };
-        selectList.onSelectionChange = (item) => {
-          selectedId = item.value;
         };
 
         const header = theme.fg("accent", theme.bold("Select vLLM Model"));
@@ -603,26 +687,28 @@ export default async function (pi: ExtensionAPI) {
         return component;
       });
 
-      if (!selectedModelId || !selectedModelId.selectedModelId) {
+      if (!selected) {
         ctx.ui.notify("No model selected", "info");
         return;
       }
 
-      const modelId = selectedModelId.selectedModelId;
+      const { modelId, endpoint } = selected;
+      const schemaLevels = schemaByEp[endpoint] ?? null;
+      const levelCandidates = schemaLevels ?? DEFAULT_REASONING_LEVELS;
 
       // Get or create config for selected model
       // User config takes precedence over vLLM values, which take precedence over hardcoded defaults
-      const maxModelLen = availableModels.find(m => m.id === modelId)?.max_model_len;
+      const maxModelLen = availableModels.find((m) => m.id === modelId && m.endpoint === endpoint)?.max_model_len;
       const currentConfigValue = config.models[modelId] || getOrDefaultModelConfig(modelId, maxModelLen);
 
       // Stored levels win; otherwise the in-memory probe; otherwise the schema set.
-      const shownLevels = currentConfigValue.thinkingLevels ?? perModelLevels[modelId] ?? schemaLevels;
+      const shownLevels = currentConfigValue.thinkingLevels ?? perModelLevels[`${endpoint}|${modelId}`] ?? schemaLevels;
       const levelsText = shownLevels?.length
         ? shownLevels.map((l) => (l === "none" ? "off" : l)).join(", ")
         : "unknown";
 
       // Show current configuration and ask user to accept or modify
-      const configText = `Current Configuration for ${modelId}:
+      const configText = `Current Configuration for ${modelId} (${endpoint}):
 
 API Type: ${currentConfigValue.api}
 Thinking Format: ${currentConfigValue.thinkingFormat || "null"}
@@ -646,7 +732,7 @@ Accept current configuration?`;
 
       if (acceptConfig) {
         // Use current config without changes (switchToModel re-saves it)
-        await switchToModel(pi, ctx, modelId, currentConfigValue, endpoint, availableModels, schemaLevels, perModelLevels);
+        await switchToModel(pi, ctx, modelId, currentConfigValue, endpoint, availableModels, schemaByEp, perModelLevels);
         return;
       }
 
@@ -668,7 +754,7 @@ Accept current configuration?`;
         if (probed?.length) {
           config.models[modelId] = { ...getOrDefaultModelConfig(modelId, maxModelLen), ...config.models[modelId], thinkingLevels: probed };
           saveConfig(config);
-          perModelLevels[modelId] = probed;
+          perModelLevels[`${endpoint}|${modelId}`] = probed;
           ctx.ui.notify(`Stored thinking levels for ${modelId}: ${probed.join(", ")}`, "success");
         } else {
           ctx.ui.notify("Could not determine thinking levels from the server", "warning");
@@ -782,7 +868,7 @@ Accept current configuration?`;
         thinkingFormat: selectedThinkingFormat === "null" ? null : selectedThinkingFormat,
       };
 
-      await switchToModel(pi, ctx, modelId, result, endpoint, availableModels, schemaLevels, perModelLevels);
+      await switchToModel(pi, ctx, modelId, result, endpoint, availableModels, schemaByEp, perModelLevels);
     },
   });
 }
@@ -797,17 +883,20 @@ async function switchToModel(
   result: VllmConfig["models"][string],
   endpoint: string,
   served: ServedModel[],
-  servedLevels: string[] | null,
-  perModelLevels: { [id: string]: string[] | null }
+  schemaByEp: { [ep: string]: string[] | null },
+  perModelLevels: { [key: string]: string[] | null }
 ): Promise<void> {
   const config = loadConfig();
-  config.endpoint = endpoint;
   config.models[modelId] = { ...getOrDefaultModelConfig(modelId), ...config.models[modelId], ...result };
   saveConfig(config);
 
-  // Must pass `served`: re-registering with [] falls back to the saved set and
-  // puts every historical model back into pi's registry.
-  const models = buildModelRegistry(config, served, servedLevels, perModelLevels);
+  // Move the chosen endpoint+model to the front so first-match-wins binds to the
+  // port the user explicitly picked when multiple servers share the same model id.
+  const ordered = [
+    ...served.filter((m) => m.id === modelId && m.endpoint === endpoint),
+    ...served.filter((m) => !(m.id === modelId && m.endpoint === endpoint)),
+  ];
+  const models = buildModelRegistry(config, ordered, schemaByEp, perModelLevels);
   pi.registerProvider("vllm-local", {
     baseUrl: endpoint,
     apiKey: "local-model",

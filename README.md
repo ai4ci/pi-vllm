@@ -1,5 +1,10 @@
 # vLLM Extension - User Guide
 
+<!-- badges: start -->
+![NPM Version](https://img.shields.io/npm/v/%40ai4ci%2Fpi-vllm)
+[![EPSRC badge](https://img.shields.io/badge/EPSRC%20grant-EP%2FY028392%2F1-05acb5)](https://gtr.ukri.org/projects?ref=EP%2FY028392%2F1)
+<!-- badges: end -->
+
 ## Overview
 
 The vLLM extension provides a single `/vllm` command that lets you:
@@ -134,3 +139,11 @@ The extension automatically sets default configuration based on model name patte
 - Configuration is saved immediately
 - Run `/vllm` again and re-select the model to verify
 - Restart pi if you suspect caching issues
+
+---
+
+## Funding
+
+The authors gratefully acknowledge the support of the UK Research and Innovation
+AI programme of the Engineering and Physical Sciences Research Council [EPSRC
+grant EP/Y028392/1](https://gtr.ukri.org/projects?ref=EP%2FY028392%2F1).

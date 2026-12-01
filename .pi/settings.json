@@ -1,0 +1,6 @@
+{
+  "packages": [
+    "-git:github.com/ai4ci/pi-vllm",
+    "../vllm-local.ts"
+  ]
+}

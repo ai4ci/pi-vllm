@@ -1,12 +1,29 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { parseTokenCount, buildModelRegistry, endpointForPort, distinctServedModels, thinkingLevelMapFrom, shouldDropEffort, VERSION, LOADED_BUILD } from "../vllm-local.ts";
+import { parseTokenCount, buildModelRegistry, endpointForPort, resolveEndpoints, firstMatchById, distinctServedModels, thinkingLevelMapFrom, shouldDropEffort, VERSION, LOADED_BUILD } from "../vllm-local.ts";
 
 assert.equal(endpointForPort("8000"), "http://localhost:8000/v1");
 assert.equal(endpointForPort(8000), "http://localhost:8000/v1");
 assert.equal(endpointForPort("http://127.0.0.1:8000/v1"), "http://127.0.0.1:8000/v1");
 assert.equal(endpointForPort("", "http://localhost:11434/v1"), "http://localhost:11434/v1");
 console.log("endpointForPort ok");
+
+assert.deepEqual(resolveEndpoints({ endpoint: "http://localhost:11434/v1" }), [
+  "http://localhost:11434/v1",
+  "http://localhost:11435/v1",
+  "http://localhost:11436/v1",
+  "http://localhost:11437/v1",
+  "http://localhost:11438/v1",
+  "http://localhost:11439/v1",
+]);
+assert.deepEqual(resolveEndpoints({ endpoint: "http://localhost:11434/v1", ports: [8000, "11434-11436", 8000, "http://10.0.0.2:9000/v1"] }), [
+  "http://localhost:8000/v1",
+  "http://localhost:11434/v1",
+  "http://localhost:11435/v1",
+  "http://localhost:11436/v1",
+  "http://10.0.0.2:9000/v1",
+]);
+console.log("resolveEndpoints ok");
 
 assert.equal(parseTokenCount("64K"), 65536);
 assert.equal(parseTokenCount("64k"), 65536);
@@ -131,6 +148,34 @@ assert.equal(shouldDropEffort("medium", undefined, ["none", "low", "high"]), tru
 assert.equal(shouldDropEffort("high", undefined, ["none", "low", "high"]), false);
 assert.equal(shouldDropEffort("medium", undefined, null), false); // nothing known, don't guess
 console.log("shouldDropEffort ok");
+
+// Multi-port: first matching endpoint wins, each model keeps its own baseUrl,
+// and per-endpoint levels are keyed by `${endpoint}|${id}` as well as plain id.
+assert.deepEqual(
+  firstMatchById([
+    { id: "shared", endpoint: "http://localhost:11434/v1" },
+    { id: "shared", endpoint: "http://localhost:11435/v1" },
+    { id: "only-b", endpoint: "http://localhost:11435/v1" },
+  ]).map((m) => [m.id, m.endpoint]),
+  [["shared", "http://localhost:11434/v1"], ["only-b", "http://localhost:11435/v1"]]
+);
+const multi = buildModelRegistry(
+  cfg,
+  [
+    { id: "m", endpoint: "http://localhost:11434/v1", max_model_len: 4096 },
+    { id: "m", endpoint: "http://localhost:11435/v1", max_model_len: 8192 },
+    { id: "n", endpoint: "http://localhost:11435/v1", max_model_len: 8192 },
+  ],
+  { "http://localhost:11434/v1": ["high"], "http://localhost:11435/v1": ["low"] },
+  { "http://localhost:11434/v1|m": ["low", "high"] }
+);
+assert.equal(multi.find((m) => m.id === "m").baseUrl, "http://localhost:11434/v1");
+assert.equal(multi.find((m) => m.id === "m").contextWindow, 4096);
+assert.equal(multi.find((m) => m.id === "m").thinkingLevelMap.low, "low");
+assert.equal(multi.find((m) => m.id === "n").baseUrl, "http://localhost:11435/v1");
+assert.equal(multi.find((m) => m.id === "n").thinkingLevelMap.low, "low");
+assert.equal(multi.find((m) => m.id === "n").thinkingLevelMap.high, null);
+console.log("multi-port buildModelRegistry ok");
 
 // /vllm --version reports the release and a content hash of the loaded file.
 assert.equal(VERSION, JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version);
