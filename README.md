@@ -84,6 +84,78 @@ Configuration is stored in `~/.pi/agent/vllm-local.json`:
 }
 ```
 
+### Authentication Configuration
+
+If your vLLM server requires an API key, you can specify authentication in the config. Keys can be:
+
+| Format | Example | Description |
+|--------|---------|-------------|
+| Plain text | `"sk-mykey123"` | Key written directly (not recommended) |
+| Env var | `"$MY_API_KEY"` | Reads from environment variable |
+| Shell command | `"!cat ~/server-key"` | Runs command, uses stdout (trimmed) |
+| SSH command | `"!ssh remote 'cat /path/to/key'"` | Fetch key over SSH |
+
+#### Default auth (applies to all endpoints)
+
+```json
+{
+  "endpoint": "http://localhost:11434/v1",
+  "auth": {
+    "key": "$MY_API_KEY"
+  }
+}
+```
+
+#### Per-endpoint auth overrides
+
+For servers on different hosts/ports with different keys:
+
+```json
+{
+  "endpoint": "http://localhost:11434/v1",
+  "auth": {
+    "key": "$LOCAL_KEY"
+  },
+  "endpoints": {
+    "http://localhost:11435/v1": {
+      "key": "$REMOTE_KEY_11435"
+    },
+    "http://remote-server:8000/v1": {
+      "key": "!ssh remote-server 'cat /path/to/key'"
+    }
+  }
+}
+```
+
+#### Custom auth header/prefix
+
+By default the extension uses `Authorization: Bearer <key>`. If your server uses a different scheme:
+
+```json
+{
+  "auth": {
+    "key": "$MY_KEY",
+    "header": "X-API-Key",
+    "prefix": ""
+  }
+}
+```
+```
+
+### Server Compatibility
+
+The extension works best with **vLLM** servers that provide full API metadata (context window, reasoning levels, etc.). It also supports **minimal OpenAI-compatible APIs** like sglang or text-generation-inference:
+
+| Feature | vLLM | Minimal APIs (sglang, etc.) |
+|---------|------|-----------------------------|
+| Model discovery | ✅ Full metadata | ✅ Basic model list |
+| Context window | ✅ From `max_model_len` | ⚠️ Uses default (32K) |
+| Reasoning support | ✅ Auto-detected | ⚠️ Must configure manually |
+| Thinking levels | ✅ Auto-probed | ⚠️ Not available |
+| Auth | ✅ Full support | ✅ Full support |
+
+When connecting to a minimal server, you'll see a warning in the UI and can manually adjust the context window and max tokens in the configuration.
+
 ### Model Configuration Options
 
 - **API Type**: Which API to use (openai-completions, openai-responses, anthropic-messages)
@@ -127,6 +199,16 @@ The extension automatically sets default configuration based on model name patte
 - Check that your vLLM server is running
 - Verify the endpoint in the config file matches your server
 - Test: `curl http://localhost:11434/v1/models`
+- If using sglang or another minimal API, make sure it exposes an OpenAI-compatible `/v1/models` endpoint
+
+### "Server appears to be a minimal API"
+
+This is a warning, not an error. The extension has detected that the server doesn't provide full vLLM metadata (like `max_model_len`).
+
+- Context window will be set to a default value (32K)
+- Reasoning features may not work if the server doesn't support them
+- You can manually adjust context window and max tokens via the `/vllm` configuration UI
+- To get full metadata, use a vLLM server instead of a minimal API server
 
 ### "Failed to switch to model"
 
